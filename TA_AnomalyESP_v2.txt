@@ -1,0 +1,1410 @@
+--[[
+Thai Anomalies (CCTV) — Anomaly ESP v2  (+ รายงานอัตโนมัติ, กรอบแดงตรงจุดผิดปกติ)
+  - อ่านข้อมูลจาก ReplicatedStorage.Sessions[SessionId][ห้อง] (Active / BrokenUntil)
+    และ PlayerGui.CameraGui (Feeds / BottomBar.ButtonBar) ตามที่เกมใช้เอง
+  - ไม่ส่ง Remote ใด ๆ ไม่แตะ Server  (ฝั่ง Client / UI เท่านั้น)
+  - รันซ้ำได้: ตัวเก่าจะถูกปิดให้อัตโนมัติ
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local CoreGui = game:GetService("CoreGui")
+
+local LP = Players.LocalPlayer
+local env = (getgenv and getgenv()) or _G
+
+if env.__TA_ESP_CLEANUP then
+	pcall(env.__TA_ESP_CLEANUP)
+	env.__TA_ESP_CLEANUP = nil
+end
+
+local cleanup -- forward declare
+local manualReport -- forward declare
+
+------------------------------------------------------------------
+-- CONFIG (เปิด/ปิดได้ใน UI)
+------------------------------------------------------------------
+local CFG = {
+	Master = true,      -- เปิด/ปิด ESP ทั้งหมด
+	ButtonMark = true,  -- กรอบแดงที่ปุ่มกล้อง (แถบล่างของเกม)
+	FeedMark = true,    -- กรอบแดงบนภาพกล้องที่กำลังดู ถ้ามีสิ่งผิดปกติ
+	Banner = true,      -- แถบแจ้งเตือนด้านบนเมื่อมีสิ่งผิดปกติใหม่
+	Details = true,     -- แสดงชนิด/คำใบ้/เวลา ในรายการ
+	Blink = false,      -- กระพริบภาพปกติ<->ภาพผิดปกติ เพื่อหาจุดต่าง
+	Refresh = 0.15,     -- วินาที ต่อการสแกน
+	SpotMark = true,    -- กรอบแดงตรงจุดผิดปกติบนภาพกล้อง
+	AutoReport = false, -- รายงานชนิดที่ถูกต้องให้อัตโนมัติ (ปิดไว้ก่อน เปิดเองเมื่อพร้อม)
+	AutoSwitch = false, -- สลับกล้องไปห้องที่มีสิ่งผิดปกติให้อัตโนมัติ (ต้องมี firesignal)
+	AutoDelay = 0.6,    -- หน่วงก่อนรายงานหลังถึงห้อง (วินาที) ให้ฝั่งเซิร์ฟเวอร์รู้ว่ากำลังดูห้องไหน
+}
+
+-- สถานะระบบรายงาน
+local RS = {
+	nextAt = 0,
+	armed = nil,
+	pending = nil,
+	halt = false,   -- หยุดอัตโนมัติถ้ารายงานพลาด (กันเสียสิทธิ์)
+	lastTry = {},
+	status = "รอ",
+	result = "",
+}
+local C = {
+	bg = Color3.fromRGB(13, 16, 14),
+	panel2 = Color3.fromRGB(24, 30, 26),
+	stroke = Color3.fromRGB(64, 76, 67),
+	text = Color3.fromRGB(228, 236, 226),
+	dim = Color3.fromRGB(141, 153, 143),
+	red = Color3.fromRGB(220, 72, 60),
+	green = Color3.fromRGB(110, 200, 120),
+	amber = Color3.fromRGB(226, 186, 104),
+	blue = Color3.fromRGB(110, 170, 255),
+	white = Color3.fromRGB(255, 255, 255),
+}
+local HEX = { red = "#DC483C", green = "#6EC878", amber = "#E2BA68", blue = "#6EAAFF", dim = "#8D998F" }
+
+-- ชนิดจาก AnomalyType ในเกม: { ชื่อเต็ม, คำใบ้, ชื่อสั้น }
+local TYPE_INFO = {
+	Entity = { "ENTITY", "มีตัว/ร่างแปลกปลอมโผล่ในภาพ", "ENT" },
+	ObjectMove = { "OBJECT MOVE", "ของขยับหรือย้ายตำแหน่ง", "MOVE" },
+	NewObject = { "NEW OBJECT", "มีของแปลกปลอมโผล่เพิ่ม", "NEW" },
+	MissingObject = { "MISSING OBJECT", "ของบางอย่างหายไป", "MISS" },
+	ObjectChange = { "OBJECT CHANGE", "ของเปลี่ยนรูป/สี/สภาพ", "CHG" },
+	Lighting = { "LIGHTING", "แสงผิดปกติ (สว่าง/มืด/เปลี่ยนสี)", "LIGHT" },
+	Shadow = { "SHADOW", "เงาผิดปกติ", "SHDW" },
+}
+local TYPE_ORDER = { "Entity", "ObjectMove", "NewObject", "MissingObject", "ObjectChange", "Lighting", "Shadow" }
+
+------------------------------------------------------------------
+-- HELPERS
+------------------------------------------------------------------
+local alive = true
+local conns = {}
+local function keep(c)
+	conns[#conns + 1] = c
+	return c
+end
+
+local function new(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props or {}) do
+		o[k] = v
+	end
+	if parent then
+		o.Parent = parent
+	end
+	return o
+end
+
+local function setProp(o, k, v)
+	if o[k] ~= v then
+		o[k] = v
+	end
+end
+
+local function esc(s)
+	return (tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+end
+
+local function fmtTime(s)
+	s = math.max(0, math.floor(s))
+	return string.format("%d:%02d", math.floor(s / 60), s % 60)
+end
+
+local function corner(o, r)
+	return new("UICorner", { CornerRadius = UDim.new(0, r or 6) }, o)
+end
+
+------------------------------------------------------------------
+-- DATA (อ่านจาก replicated state ของเกม)
+------------------------------------------------------------------
+-- ชื่อสิ่งผิดปกติ: ใช้ตรรกะเดียวกับหน้าสรุปของเกม (Title attr หรือแปลงจากชื่อแพตช์ เช่น Move_Chair)
+local function splitWords(s)
+	s = tostring(s)
+	s = s:gsub("(%l)(%u)", "%1 %2")
+	s = s:gsub("(%u)(%u%l)", "%1 %2")
+	s = s:gsub("(%a)(%d)", "%1 %2")
+	s = s:gsub("_", " ")
+	s = s:gsub("(%a)([%w']*)", function(a, b)
+		return string.upper(a) .. b
+	end)
+	return s
+end
+
+local TITLE_PLAIN = { Light = true, Lighting = true, Change = true, Entity = true }
+
+local function titleOf(p)
+	local t = p:GetAttribute("Title")
+	if type(t) == "string" and t ~= "" then
+		return t
+	end
+	local pre, rest = p.Name:match("^(%a+)_(.+)$")
+	if not pre then
+		return splitWords(p.Name)
+	end
+	local w = splitWords(rest)
+	if pre == "Missing" then
+		return "Missing " .. w
+	elseif pre == "Move" then
+		return w .. " Moved"
+	elseif pre == "Shadow" then
+		if w:match("^Behind") or w:match("^On ") or w:match("^In ") or w:match("^Under") then
+			return "Shadow " .. w
+		end
+		return w .. " Shadow"
+	elseif pre == "New" then
+		if w:match("^Second") or w:match("^Third") or w:match("^Fourth") or w:match("^Wet") then
+			return w
+		end
+		return "New " .. w
+	elseif TITLE_PLAIN[pre] then
+		return w
+	end
+	return splitWords(pre) .. " " .. w
+end
+local function getSession()
+	local sid = LP:GetAttribute("SessionId")
+	if sid == nil or sid == "" then
+		return nil
+	end
+	local sessions = ReplicatedStorage:FindFirstChild("Sessions")
+	return sessions and sessions:FindFirstChild(tostring(sid)) or nil
+end
+
+local function getCameraGui()
+	local pg = LP:FindFirstChild("PlayerGui")
+	local cg = pg and pg:FindFirstChild("CameraGui")
+	if cg and cg:IsA("ScreenGui") then
+		return cg
+	end
+	return nil
+end
+
+local function scan()
+	local session = getSession()
+	local cg = getCameraGui()
+	local vp = cg and cg:FindFirstChild("Viewport")
+	local feeds = vp and vp:FindFirstChild("Feeds")
+	local out = { session = session, cg = cg, feeds = feeds, rooms = {}, active = 0 }
+	if not session then
+		return out
+	end
+	out.phase = session:GetAttribute("Phase")
+	out.over = session:GetAttribute("ShiftOver") == true
+	out.tutorial = session:GetAttribute("Tutorial") == true
+	out.attemptsMax = LP:GetAttribute("MaxAttempts") or 3
+	out.attemptsLeft = LP:GetAttribute("AttemptsLeft") or out.attemptsMax
+	out.outOfAttempts = LP:GetAttribute("OutOfAttempts") == true
+	local sr = LP:GetAttribute("SearchingRoom")
+	out.searchingRoom = (type(sr) == "string" and sr ~= "") and sr or nil
+	out.watching = cg and cg:GetAttribute("CurrentRoom") or nil
+	local now = workspace:GetServerTimeNow()
+	for _, f in ipairs(session:GetChildren()) do
+		if f:IsA("Folder") then
+			local feed = feeds and feeds:FindFirstChild(f.Name) or nil
+			if feed or f:GetAttribute("Active") ~= nil then
+				local active = f:GetAttribute("Active")
+				if type(active) ~= "string" then
+					active = ""
+				end
+				local brokenUntil = tonumber(f:GetAttribute("BrokenUntil")) or 0
+				local img, atype, title, desc
+				if active ~= "" and feed then
+					local an = feed:FindFirstChild("Anomalies")
+					img = an and an:FindFirstChild(active) or nil
+					atype = img and img:GetAttribute("AnomalyType") or nil
+					if img then
+						local okT, tt = pcall(titleOf, img)
+						title = okT and tt or nil
+						local dd = img:GetAttribute("Description")
+						if type(dd) == "string" and dd ~= "" then
+							desc = dd
+						end
+					end
+				end
+				out.rooms[#out.rooms + 1] = {
+					name = f.Name,
+					cam = feed and tonumber(feed:GetAttribute("CamNumber")) or nil,
+					active = active,
+					type = atype,
+					title = title,
+					desc = desc,
+					img = img,
+					feed = feed,
+					broken = now < brokenUntil,
+					left = brokenUntil - now,
+					searching = (f:GetAttribute("SearchBy") or "") ~= "",
+					result = f:GetAttribute("SearchResult") or "",
+					resultBy = f:GetAttribute("SearchByUserId"),
+				}
+				if active ~= "" then
+					out.active = out.active + 1
+				end
+			end
+		end
+	end
+	table.sort(out.rooms, function(a, b)
+		local ca, cb = a.cam or 99, b.cam or 99
+		if ca == cb then
+			return a.name < b.name
+		end
+		return ca < cb
+	end)
+	return out
+end
+
+------------------------------------------------------------------
+-- UI
+------------------------------------------------------------------
+local cam0 = workspace.CurrentCamera
+local vpSize = (cam0 and cam0.ViewportSize) or Vector2.new(800, 400)
+local PW = math.clamp(math.floor(vpSize.X * 0.42), 250, 340)
+local PH = math.clamp(math.floor(vpSize.Y * 0.85), 180, 460)
+local TH = 30
+
+local gui = new("ScreenGui", {
+	Name = "TA_AnomalyESP",
+	ResetOnSpawn = false,
+	DisplayOrder = 100000,
+	IgnoreGuiInset = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+local parented = false
+if gethui then
+	parented = pcall(function()
+		gui.Parent = gethui()
+	end) and gui.Parent ~= nil
+end
+if not parented then
+	parented = pcall(function()
+		gui.Parent = CoreGui
+	end) and gui.Parent ~= nil
+end
+if not parented then
+	gui.Parent = LP:WaitForChild("PlayerGui")
+end
+
+-- ปุ่มลอย เปิด/ซ่อนแผง
+local floatBtn = new("TextButton", {
+	Name = "ToggleUI",
+	Size = UDim2.fromOffset(38, 38),
+	Position = UDim2.fromOffset(8, 8),
+	BackgroundColor3 = C.bg,
+	BackgroundTransparency = 0.1,
+	Text = "ESP",
+	TextColor3 = C.green,
+	Font = Enum.Font.GothamBold,
+	TextSize = 11,
+	BorderSizePixel = 0,
+}, gui)
+new("UICorner", { CornerRadius = UDim.new(1, 0) }, floatBtn)
+local floatStroke = new("UIStroke", { Color = C.green, Thickness = 2 }, floatBtn)
+
+-- แถบแจ้งเตือน
+local banner = new("TextLabel", {
+	Name = "Banner",
+	AnchorPoint = Vector2.new(0.5, 0),
+	Position = UDim2.new(0.5, 0, 0, 6),
+	Size = UDim2.fromOffset(math.min(math.floor(vpSize.X * 0.7), 460), 30),
+	BackgroundColor3 = C.red,
+	BackgroundTransparency = 0.12,
+	TextColor3 = C.white,
+	Font = Enum.Font.GothamBold,
+	TextSize = 14,
+	TextWrapped = true,
+	Visible = false,
+	ZIndex = 50,
+	Text = "",
+}, gui)
+corner(banner, 8)
+
+-- แผงหลัก
+local panel = new("Frame", {
+	Name = "Panel",
+	Size = UDim2.fromOffset(PW, PH),
+	Position = UDim2.fromOffset(52, 8),
+	BackgroundColor3 = C.bg,
+	BackgroundTransparency = 0.05,
+	BorderSizePixel = 0,
+	Active = true,
+	ClipsDescendants = true,
+}, gui)
+corner(panel, 10)
+new("UIStroke", { Color = C.stroke, Thickness = 1.5 }, panel)
+
+local titleBar = new("Frame", {
+	Name = "TitleBar",
+	Size = UDim2.new(1, 0, 0, TH),
+	BackgroundColor3 = Color3.fromRGB(30, 38, 33),
+	BorderSizePixel = 0,
+	Active = true,
+}, panel)
+local titleLbl = new("TextLabel", {
+	BackgroundTransparency = 1,
+	Position = UDim2.fromOffset(10, 0),
+	Size = UDim2.new(1, -50, 1, 0),
+	Text = "ANOMALY ESP",
+	TextColor3 = C.text,
+	Font = Enum.Font.GothamBold,
+	TextSize = 13,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+}, titleBar)
+local collapseBtn = new("TextButton", {
+	AnchorPoint = Vector2.new(1, 0.5),
+	Position = UDim2.new(1, -6, 0.5, 0),
+	Size = UDim2.fromOffset(32, 22),
+	BackgroundColor3 = C.panel2,
+	Text = "-",
+	TextColor3 = C.text,
+	Font = Enum.Font.GothamBold,
+	TextSize = 16,
+	BorderSizePixel = 0,
+}, titleBar)
+corner(collapseBtn, 6)
+
+local body = new("ScrollingFrame", {
+	Name = "Body",
+	Position = UDim2.fromOffset(0, TH),
+	Size = UDim2.new(1, 0, 1, -TH),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 4,
+	ScrollBarImageColor3 = C.dim,
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollingDirection = Enum.ScrollingDirection.Y,
+	ElasticBehavior = Enum.ElasticBehavior.Never,
+}, panel)
+new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, body)
+new("UIPadding", {
+	PaddingLeft = UDim.new(0, 6),
+	PaddingRight = UDim.new(0, 10),
+	PaddingTop = UDim.new(0, 6),
+	PaddingBottom = UDim.new(0, 8),
+}, body)
+
+-- ลากแผงด้วย title bar (รองรับมือถือ)
+do
+	local dragging, dragInput, startInput, startPos = false, nil, nil, nil
+	keep(titleBar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragInput = input
+			startInput = input.Position
+			startPos = panel.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end))
+	keep(UserInputService.InputChanged:Connect(function(input)
+		if not dragging or not dragInput then
+			return
+		end
+		local isMouseMove = input.UserInputType == Enum.UserInputType.MouseMovement
+			and dragInput.UserInputType == Enum.UserInputType.MouseButton1
+		if isMouseMove or input == dragInput then
+			local d = input.Position - startInput
+			local cam = workspace.CurrentCamera
+			local vp = (cam and cam.ViewportSize) or Vector2.new(800, 400)
+			local x = math.clamp(startPos.X.Offset + d.X, 0, math.max(0, vp.X - 70))
+			local y = math.clamp(startPos.Y.Offset + d.Y, 0, math.max(0, vp.Y - TH - 10))
+			panel.Position = UDim2.fromOffset(x, y)
+		end
+	end))
+end
+
+local collapsed = false
+keep(collapseBtn.Activated:Connect(function()
+	collapsed = not collapsed
+	body.Visible = not collapsed
+	collapseBtn.Text = collapsed and "+" or "-"
+	panel.Size = UDim2.fromOffset(PW, collapsed and TH or PH)
+end))
+keep(floatBtn.Activated:Connect(function()
+	panel.Visible = not panel.Visible
+end))
+
+local needUpdate = true
+
+local function makeHeader(text, order)
+	return new("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 18),
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = C.amber,
+		Font = Enum.Font.GothamBold,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		LayoutOrder = order,
+	}, body)
+end
+
+local function makeToggle(text, key, order, onChange)
+	local row = new("Frame", {
+		Size = UDim2.new(1, 0, 0, 32),
+		BackgroundColor3 = C.panel2,
+		BorderSizePixel = 0,
+		LayoutOrder = order,
+	}, body)
+	corner(row, 7)
+	new("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(8, 0),
+		Size = UDim2.new(1, -64, 1, 0),
+		Text = text,
+		TextColor3 = C.text,
+		Font = Enum.Font.Gotham,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, row)
+	local btn = new("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -6, 0.5, 0),
+		Size = UDim2.fromOffset(46, 22),
+		Font = Enum.Font.GothamBold,
+		TextSize = 11,
+		TextColor3 = C.white,
+		BorderSizePixel = 0,
+		AutoButtonColor = false,
+	}, row)
+	new("UICorner", { CornerRadius = UDim.new(1, 0) }, btn)
+	local function refresh()
+		local on = CFG[key]
+		btn.Text = on and "ON" or "OFF"
+		btn.BackgroundColor3 = on and Color3.fromRGB(46, 160, 72) or Color3.fromRGB(150, 52, 48)
+	end
+	refresh()
+	keep(btn.Activated:Connect(function()
+		CFG[key] = not CFG[key]
+		refresh()
+		needUpdate = true
+		if onChange then
+			onChange(CFG[key])
+		end
+	end))
+	return row
+end
+
+-- ===== ลำดับใน UI =====
+makeToggle("ESP หลัก (เปิด/ปิดทั้งหมด)", "Master", 1)
+
+local summary = new("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundColor3 = C.panel2,
+	BorderSizePixel = 0,
+	Text = "กำลังตรวจหา...",
+	TextColor3 = C.text,
+	Font = Enum.Font.Gotham,
+	TextSize = 12,
+	TextWrapped = true,
+	RichText = true,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top,
+	LayoutOrder = 2,
+}, body)
+corner(summary, 7)
+new("UIPadding", {
+	PaddingLeft = UDim.new(0, 8),
+	PaddingRight = UDim.new(0, 8),
+	PaddingTop = UDim.new(0, 6),
+	PaddingBottom = UDim.new(0, 6),
+}, summary)
+
+makeHeader("-- รายการกล้อง (แดง = มีสิ่งผิดปกติ) --", 3)
+
+-- (แถวห้องจะถูกสร้างที่ LayoutOrder 100-299)
+
+makeHeader("-- รายงานสิ่งผิดปกติ --", 300)
+makeToggle("รายงานอัตโนมัติ (ส่งชนิดที่ถูกต้อง)", "AutoReport", 301, function(on)
+	if on then
+		RS.halt = false
+	end
+end)
+makeToggle("สลับกล้องอัตโนมัติ (ไปห้องที่มี)", "AutoSwitch", 302)
+
+local reportBtn = new("TextButton", {
+	Size = UDim2.new(1, 0, 0, 30),
+	BackgroundColor3 = Color3.fromRGB(46, 110, 70),
+	Text = "รายงานกล้องที่กำลังดู (เมื่อมีสิ่งผิดปกติ)",
+	TextColor3 = C.white,
+	Font = Enum.Font.GothamBold,
+	TextSize = 12,
+	TextWrapped = true,
+	BorderSizePixel = 0,
+	LayoutOrder = 303,
+}, body)
+corner(reportBtn, 7)
+keep(reportBtn.Activated:Connect(function()
+	if manualReport then
+		manualReport()
+	end
+end))
+
+local reportLbl = new("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundColor3 = C.panel2,
+	BorderSizePixel = 0,
+	Text = "สถานะ: รอ",
+	TextColor3 = C.text,
+	Font = Enum.Font.Gotham,
+	TextSize = 11,
+	TextWrapped = true,
+	RichText = true,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top,
+	LayoutOrder = 304,
+}, body)
+corner(reportLbl, 7)
+new("UIPadding", {
+	PaddingLeft = UDim.new(0, 8),
+	PaddingRight = UDim.new(0, 8),
+	PaddingTop = UDim.new(0, 5),
+	PaddingBottom = UDim.new(0, 5),
+}, reportLbl)
+
+makeHeader("-- ตั้งค่า --", 320)
+makeToggle("กรอบแดงตรงจุดผิดปกติ", "SpotMark", 321)
+makeToggle("กรอบแดงที่ปุ่มกล้อง", "ButtonMark", 322)
+makeToggle("กรอบแดงบนภาพกล้อง", "FeedMark", 323)
+makeToggle("แถบแจ้งเตือนด้านบน", "Banner", 324)
+makeToggle("รายละเอียด (ชนิด/คำใบ้/เวลา)", "Details", 325)
+makeToggle("กระพริบเทียบภาพ (หาจุดต่าง)", "Blink", 326)
+
+local unloadBtn = new("TextButton", {
+	Size = UDim2.new(1, 0, 0, 30),
+	BackgroundColor3 = Color3.fromRGB(110, 40, 36),
+	Text = "ปิดสคริปต์ (Unload)",
+	TextColor3 = C.white,
+	Font = Enum.Font.GothamBold,
+	TextSize = 12,
+	BorderSizePixel = 0,
+	LayoutOrder = 340,
+}, body)
+corner(unloadBtn, 7)
+keep(unloadBtn.Activated:Connect(function()
+	cleanup()
+end))
+
+makeHeader("-- ชนิดสิ่งผิดปกติ (คำใบ้) --", 400)
+do
+	local lines = {}
+	for _, k in ipairs(TYPE_ORDER) do
+		local info = TYPE_INFO[k]
+		lines[#lines + 1] = string.format("<b>%s</b>  %s", info[1], info[2])
+	end
+	lines[#lines + 1] = '<font color="' .. HEX.dim .. '">สิ่งผิดปกติไม่เกิดในกล้องที่กำลังดู — สลับไปกล้องที่ขึ้นสีแดงแล้วเทียบภาพ</font>'
+	new("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = C.panel2,
+		BorderSizePixel = 0,
+		Text = table.concat(lines, "\n"),
+		TextColor3 = C.text,
+		Font = Enum.Font.Gotham,
+		TextSize = 11,
+		TextWrapped = true,
+		RichText = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		LayoutOrder = 401,
+	}, body)
+end
+
+------------------------------------------------------------------
+-- แถวรายการห้อง
+------------------------------------------------------------------
+local rows = {}
+
+local function makeRow(name)
+	local f = new("Frame", {
+		Name = "Row_" .. name,
+		Size = UDim2.new(1, 0, 0, 30),
+		BackgroundColor3 = C.panel2,
+		BorderSizePixel = 0,
+	}, body)
+	corner(f, 7)
+	local stroke = new("UIStroke", { Color = C.stroke, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, f)
+	local camLbl = new("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(6, 0),
+		Size = UDim2.fromOffset(42, 28),
+		Text = "CAM ?",
+		TextColor3 = C.dim,
+		Font = Enum.Font.GothamBold,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, f)
+	local nameLbl = new("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(50, 0),
+		Size = UDim2.new(1, -50 - 86, 0, 28),
+		Text = name,
+		TextColor3 = C.text,
+		Font = Enum.Font.GothamBold,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, f)
+	local stateLbl = new("TextLabel", {
+		AnchorPoint = Vector2.new(1, 0),
+		BackgroundTransparency = 1,
+		Position = UDim2.new(1, -6, 0, 0),
+		Size = UDim2.fromOffset(82, 28),
+		Text = "",
+		TextColor3 = C.green,
+		Font = Enum.Font.GothamBold,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Right,
+	}, f)
+	local detail = new("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(6, 26),
+		Size = UDim2.new(1, -12, 0, 42),
+		Text = "",
+		TextColor3 = C.dim,
+		Font = Enum.Font.Gotham,
+		TextSize = 11,
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		Visible = false,
+	}, f)
+	return { frame = f, stroke = stroke, cam = camLbl, name = nameLbl, state = stateLbl, detail = detail }
+end
+
+------------------------------------------------------------------
+-- กรอบไฮไลต์ (ปุ่มกล้อง / ภาพกล้อง)
+------------------------------------------------------------------
+local btnMarks, feedMarks = {}, {}
+
+local function destroyMark(tbl, key)
+	local m = tbl[key]
+	tbl[key] = nil
+	if m then
+		pcall(function()
+			m:Destroy()
+		end)
+	end
+end
+
+local function clearMarks(tbl)
+	for k in pairs(tbl) do
+		destroyMark(tbl, k)
+	end
+end
+
+local function pulse(stroke)
+	TweenService:Create(
+		stroke,
+		TweenInfo.new(0.45, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+		{ Transparency = 0.65 }
+	):Play()
+end
+
+local function ensureBtnMark(btn, label)
+	local m = btnMarks[btn]
+	if not m or not m.Parent then
+		m = new("Frame", {
+			Name = "TA_ESP_Mark",
+			BackgroundTransparency = 1,
+			Active = false,
+			Position = UDim2.fromOffset(2, 2),
+			Size = UDim2.new(1, -4, 1, -4),
+			ZIndex = btn.ZIndex + 20,
+		}, btn)
+		local cr = btn:FindFirstChildOfClass("UICorner")
+		if cr then
+			cr:Clone().Parent = m
+		end
+		local stroke = new("UIStroke", { Color = C.red, Thickness = 3, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, m)
+		local tag = new("TextLabel", {
+			Name = "Tag",
+			AnchorPoint = Vector2.new(0.5, 1),
+			Position = UDim2.new(0.5, 0, 1, -1),
+			Size = UDim2.fromOffset(0, 14),
+			AutomaticSize = Enum.AutomaticSize.X,
+			BackgroundColor3 = C.red,
+			BorderSizePixel = 0,
+			TextColor3 = C.white,
+			Font = Enum.Font.GothamBold,
+			TextSize = 9,
+			Text = label,
+			ZIndex = btn.ZIndex + 21,
+		}, m)
+		new("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, tag)
+		pulse(stroke)
+		btnMarks[btn] = m
+	end
+	local tag = m:FindFirstChild("Tag")
+	if tag and tag.Text ~= label then
+		tag.Text = label
+	end
+end
+
+local function ensureFeedMark(feed, label)
+	local m = feedMarks[feed]
+	if not m or not m.Parent then
+		m = new("Frame", {
+			Name = "TA_ESP_Feed",
+			BackgroundTransparency = 1,
+			Active = false,
+			Size = UDim2.fromScale(1, 1),
+			ZIndex = feed.ZIndex + 50,
+		}, feed)
+		local stroke = new("UIStroke", { Color = C.red, Thickness = 4, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, m)
+		local tag = new("TextLabel", {
+			Name = "Tag",
+			AnchorPoint = Vector2.new(0.5, 0),
+			Position = UDim2.new(0.5, 0, 0, 4),
+			Size = UDim2.fromOffset(0, 20),
+			AutomaticSize = Enum.AutomaticSize.X,
+			BackgroundColor3 = C.red,
+			BackgroundTransparency = 0.1,
+			BorderSizePixel = 0,
+			TextColor3 = C.white,
+			Font = Enum.Font.GothamBold,
+			TextSize = 12,
+			Text = label,
+			ZIndex = feed.ZIndex + 51,
+		}, m)
+		new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, tag)
+		corner(tag, 6)
+		pulse(stroke)
+		feedMarks[feed] = m
+	end
+	local tag = m:FindFirstChild("Tag")
+	if tag and tag.Text ~= label then
+		tag.Text = label
+	end
+end
+
+------------------------------------------------------------------
+-- กรอบแดงตรงจุดผิดปกติ (วางเป็นลูกของแพตช์ ตรงกับตำแหน่ง/ขนาดที่เกมกำหนดเสมอ)
+------------------------------------------------------------------
+local spotMarks = {}
+
+local function ensureSpotMark(img, label)
+	local m = spotMarks[img]
+	if not m or not m.Parent then
+		m = new("Frame", {
+			Name = "TA_ESP_Spot",
+			BackgroundTransparency = 1,
+			Active = false,
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.new(1, 12, 1, 12),
+			ZIndex = img.ZIndex + 30,
+		}, img)
+		local stroke = new("UIStroke", { Color = C.red, Thickness = 3, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, m)
+		local tag = new("TextLabel", {
+			Name = "Tag",
+			AnchorPoint = Vector2.new(0.5, 1),
+			Position = UDim2.new(0.5, 0, 0, -3),
+			Size = UDim2.fromOffset(0, 18),
+			AutomaticSize = Enum.AutomaticSize.X,
+			BackgroundColor3 = C.red,
+			BorderSizePixel = 0,
+			TextColor3 = C.white,
+			Font = Enum.Font.GothamBold,
+			TextSize = 11,
+			Text = label,
+			ZIndex = img.ZIndex + 31,
+		}, m)
+		new("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }, tag)
+		corner(tag, 5)
+		pulse(stroke)
+		spotMarks[img] = m
+	end
+	local tag = m:FindFirstChild("Tag")
+	if tag and tag.Text ~= label then
+		tag.Text = label
+	end
+end
+
+------------------------------------------------------------------
+-- รายงานสิ่งผิดปกติ (ใช้ remote เดียวกับปุ่ม Confirm ของเกม)
+--   ReplicatedStorage.Events.ReportRequestEvent:FireServer(AnomalyType)
+------------------------------------------------------------------
+local function findRoom(d, name)
+	for _, r in ipairs(d.rooms) do
+		if r.name == name then
+			return r
+		end
+	end
+	return nil
+end
+
+local function getReportEvent()
+	local evs = ReplicatedStorage:FindFirstChild("Events")
+	local ev = evs and evs:FindFirstChild("ReportRequestEvent") or nil
+	if ev and ev:IsA("RemoteEvent") then
+		return ev
+	end
+	return nil
+end
+
+-- ตรวจว่าชนิดนี้มีเป็นตัวเลือกในแผงรายงานของเกมจริง (กันส่งชนิดที่เกมไม่รู้จัก)
+local function optionExists(cg, t)
+	local rp = cg and cg:FindFirstChild("RightPanel")
+	local opts = rp and rp:FindFirstChild("Options")
+	if not opts then
+		return true
+	end
+	local any, found = false, false
+	for _, b in ipairs(opts:GetChildren()) do
+		local at = b:GetAttribute("AnomalyType")
+		if at ~= nil then
+			any = true
+			if at == t then
+				found = true
+			end
+		end
+	end
+	if not any then
+		return true
+	end
+	return found
+end
+
+-- เงื่อนไขเดียวกับที่ปุ่ม Confirm ของเกมตรวจก่อนส่ง
+local function reportBlockReason(d)
+	if not d.session then
+		return "ไม่มีกะ"
+	end
+	if d.over then
+		return "จบกะแล้ว"
+	end
+	if d.phase ~= "running" then
+		return "กะยังไม่เริ่ม"
+	end
+	if d.outOfAttempts or (d.attemptsLeft or 1) <= 0 then
+		return "หมดสิทธิ์รายงาน"
+	end
+	if d.searchingRoom then
+		return "กำลังตรวจห้อง " .. d.searchingRoom
+	end
+	return nil
+end
+
+local function sendReport(d, r)
+	local why = reportBlockReason(d)
+	if why then
+		return false, why
+	end
+	if not r or r.active == "" then
+		return false, "ห้องนี้ไม่มีสิ่งผิดปกติ (ไม่ส่ง กันเสียสิทธิ์)"
+	end
+	if r.broken then
+		return false, "กล้องดับ"
+	end
+	if r.searching then
+		return false, "ห้องนี้กำลังถูกตรวจ"
+	end
+	local t = r.type
+	if type(t) ~= "string" or not TYPE_INFO[t] then
+		return false, "ไม่รู้ชนิด (" .. tostring(t) .. ") — ไม่ส่ง"
+	end
+	if not optionExists(d.cg, t) then
+		return false, "เกมไม่มีตัวเลือก " .. t .. " — ไม่ส่ง"
+	end
+	local ev = getReportEvent()
+	if not ev then
+		return false, "ไม่พบ ReportRequestEvent"
+	end
+	local ok, err = pcall(function()
+		ev:FireServer(t)
+	end)
+	if not ok then
+		return false, "ส่งไม่สำเร็จ: " .. tostring(err)
+	end
+	local key = r.name .. "|" .. r.active
+	RS.pending = { room = r.name, key = key, t = os.clock(), type = t, cam = r.cam }
+	RS.lastTry[key] = os.clock()
+	return true, string.format("ส่งรายงาน CAM %s: %s", tostring(r.cam or "?"), TYPE_INFO[t][1])
+end
+
+-- สลับกล้องด้วยการกดปุ่มกล้องของเกม (ให้เกมจัดการภาพ/ส่ง WatchRoom เอง)
+local function switchCamera(d, roomName)
+	local bar = d.cg and d.cg:FindFirstChild("BottomBar")
+	bar = bar and bar:FindFirstChild("ButtonBar") or nil
+	local btn = bar and bar:FindFirstChild(roomName) or nil
+	if not btn then
+		return false
+	end
+	if firesignal then
+		if pcall(firesignal, btn.Activated) then
+			return true
+		end
+	end
+	if getconnections then
+		local ok, list = pcall(getconnections, btn.Activated)
+		if ok and type(list) == "table" and #list > 0 then
+			local fired = false
+			for _, c in ipairs(list) do
+				if pcall(function()
+					c:Fire()
+				end) then
+					fired = true
+				end
+			end
+			return fired
+		end
+	end
+	return false
+end
+
+-- ติดตามผลการตรวจหลังส่งรายงาน (SearchResult: ok / fail)
+local function trackResult(d)
+	local p = RS.pending
+	if not p then
+		return
+	end
+	if os.clock() - p.t > 12 then
+		RS.pending = nil
+		RS.result = "ไม่ได้รับผลตรวจ (หมดเวลา)"
+		return
+	end
+	local r = findRoom(d, p.room)
+	if not r then
+		return
+	end
+	if (r.name .. "|" .. r.active) ~= p.key then
+		RS.result = string.format("CAM %s: สิ่งผิดปกติหายไป (น่าจะรายงานถูก)", tostring(p.cam or "?"))
+		RS.pending = nil
+		return
+	end
+	if r.searching and r.result == "" then
+		p.sawSearch = true
+	end
+	if p.sawSearch and r.result ~= "" and r.resultBy == LP.UserId then
+		local label = TYPE_INFO[p.type] and TYPE_INFO[p.type][1] or tostring(p.type)
+		if r.result == "ok" then
+			RS.result = string.format("CAM %s: ถูกต้อง (%s)", tostring(p.cam or "?"), label)
+		else
+			RS.result = string.format("CAM %s: พลาด (%s) -1 สิทธิ์", tostring(p.cam or "?"), label)
+			if CFG.AutoReport then
+				RS.halt = true
+			end
+		end
+		RS.pending = nil
+	end
+end
+
+local function autoStep(d)
+	if not CFG.AutoReport then
+		RS.armed = nil
+		return
+	end
+	if RS.halt then
+		RS.status = "หยุดอัตโนมัติ (รายงานพลาด) — สลับปุ่มรายงานอัตโนมัติ OFF/ON เพื่อเริ่มใหม่"
+		return
+	end
+	local now = os.clock()
+	if now < RS.nextAt then
+		return
+	end
+	local why = reportBlockReason(d)
+	if why then
+		RS.status = why
+		RS.armed = nil
+		return
+	end
+	if RS.pending then
+		RS.status = "รอผลตรวจ..."
+		return
+	end
+
+	local cur = d.watching and findRoom(d, d.watching) or nil
+	if cur and cur.active ~= "" and not cur.broken and not cur.searching then
+		local key = cur.name .. "|" .. cur.active
+		if RS.lastTry[key] and now - RS.lastTry[key] < 12 then
+			RS.status = "รอ (เพิ่งรายงานห้องนี้)"
+			return
+		end
+		if not RS.armed or RS.armed.key ~= key then
+			RS.armed = { key = key, t = now, delay = CFG.AutoDelay + math.random() * 0.25 }
+		end
+		if now - RS.armed.t >= RS.armed.delay then
+			local _, msg = sendReport(d, cur)
+			RS.status = msg
+			RS.armed = nil
+			RS.nextAt = now + 1.0
+		else
+			RS.status = "เตรียมรายงาน..."
+		end
+		return
+	end
+	RS.armed = nil
+
+	if CFG.AutoSwitch then
+		for _, r in ipairs(d.rooms) do
+			if r.active ~= "" and not r.broken and not r.searching and r.name ~= d.watching then
+				local key = r.name .. "|" .. r.active
+				if not (RS.lastTry[key] and now - RS.lastTry[key] < 12) then
+					if switchCamera(d, r.name) then
+						RS.status = "สลับไป " .. (r.cam and ("CAM " .. tostring(r.cam)) or r.name)
+						RS.nextAt = now + 0.35
+					else
+						RS.status = "สลับกล้องไม่ได้ (executor ไม่รองรับ firesignal) — สลับเองได้เลย"
+						RS.nextAt = now + 3
+					end
+					return
+				end
+			end
+		end
+		RS.status = "รอสิ่งผิดปกติใหม่..."
+	else
+		RS.status = "รอ (สลับไปกล้องที่มีสิ่งผิดปกติ)"
+	end
+end
+
+manualReport = function()
+	local d = scan()
+	local cur = d.watching and findRoom(d, d.watching) or nil
+	local _, msg = sendReport(d, cur)
+	RS.status = msg
+	needUpdate = true
+end
+------------------------------------------------------------------
+-- กระพริบเทียบภาพ (ทางเลือก)
+------------------------------------------------------------------
+local blinkTarget = nil -- { img, room }
+local blinkOn = nil -- { img, room } ที่กำลังกระพริบอยู่
+
+local function restoreBlink()
+	local b = blinkOn
+	blinkOn = nil
+	if b and b.img and b.img.Parent then
+		local want = false
+		pcall(function()
+			local s = getSession()
+			local f = s and s:FindFirstChild(b.room)
+			want = f ~= nil and f:GetAttribute("Active") == b.img.Name
+		end)
+		b.img.Visible = want
+	end
+end
+
+local function blinkStep()
+	local t = blinkTarget
+	if CFG.Master and CFG.Blink and t and t.img and t.img.Parent then
+		if blinkOn and blinkOn.img ~= t.img then
+			restoreBlink()
+		end
+		blinkOn = t
+		local on = (math.floor(os.clock() / 0.4) % 2) == 0
+		if t.img.Visible ~= on then
+			t.img.Visible = on
+		end
+	elseif blinkOn then
+		restoreBlink()
+	end
+end
+
+------------------------------------------------------------------
+-- UPDATE
+------------------------------------------------------------------
+local lastSid, armed = nil, false
+local seen = {}
+local bannerUntil = 0
+
+local function showBanner(text)
+	banner.Text = text
+	banner.Visible = true
+	bannerUntil = os.clock() + 4.5
+end
+
+local function pruneRows(keepSet)
+	for name, row in pairs(rows) do
+		if not keepSet[name] then
+			pcall(function()
+				row.frame:Destroy()
+			end)
+			rows[name] = nil
+		end
+	end
+end
+
+local function clearOverlays()
+	clearMarks(btnMarks)
+	clearMarks(feedMarks)
+	clearMarks(spotMarks)
+	blinkTarget = nil
+	if blinkOn then
+		restoreBlink()
+	end
+end
+
+local function setHeaderState(activeCount, camsText)
+	if activeCount > 0 then
+		titleLbl.Text = string.format("ANOMALY ESP · %d พบ  %s", activeCount, camsText or "")
+		titleLbl.TextColor3 = C.red
+		floatBtn.TextColor3 = C.red
+		floatStroke.Color = C.red
+	else
+		titleLbl.Text = "ANOMALY ESP"
+		titleLbl.TextColor3 = C.text
+		floatBtn.TextColor3 = C.green
+		floatStroke.Color = C.green
+	end
+end
+
+local function update()
+	if not CFG.Master then
+		clearOverlays()
+		pruneRows({})
+		banner.Visible = false
+		summary.Text = '<font color="' .. HEX.dim .. '">ESP ปิดอยู่</font>'
+		setHeaderState(0)
+		return
+	end
+
+	local d = scan()
+	local sid = LP:GetAttribute("SessionId")
+	if sid ~= lastSid then
+		lastSid = sid
+		seen = {}
+		armed = false
+	end
+
+	if not d.session then
+		clearOverlays()
+		pruneRows({})
+		summary.Text = '<font color="' .. HEX.amber .. '">ยังไม่พบกะที่กำลังเล่น (Session)</font>\nเข้าเกม/เริ่มกะก่อน แล้ว ESP จะทำงานเอง'
+		setHeaderState(0)
+		return
+	end
+
+	local bar = d.cg and d.cg:FindFirstChild("BottomBar") or nil
+	bar = bar and bar:FindFirstChild("ButtonBar") or nil
+
+	local keepRows, wantBtn, wantFeed, wantSpot = {}, {}, {}, {}
+	local camNames = {}
+	blinkTarget = nil
+
+	for _, r in ipairs(d.rooms) do
+		keepRows[r.name] = true
+		local row = rows[r.name]
+		if not row then
+			row = makeRow(r.name)
+			rows[r.name] = row
+		end
+
+		local watching = (d.watching ~= nil and d.watching == r.name)
+		local info = r.type and TYPE_INFO[r.type] or nil
+		local typeLabel = info and info[1] or (r.type and tostring(r.type) or "?")
+		local typeShort = info and info[3] or "?"
+		local hint = info and info[2] or ""
+		local camText = r.cam and ("CAM " .. tostring(r.cam)) or "CAM ?"
+		local title = r.title or ""
+
+		local elapsed = 0
+		if r.active ~= "" then
+			local s = seen[r.name]
+			if not s or s.key ~= r.active then
+				s = { key = r.active, t = os.clock() }
+				seen[r.name] = s
+				if armed and CFG.Banner then
+					showBanner(string.format("ANOMALY  %s · %s · %s%s", camText, r.name, title ~= "" and (title .. " · ") or "", typeLabel))
+				end
+			end
+			elapsed = os.clock() - s.t
+			camNames[#camNames + 1] = camText
+		else
+			seen[r.name] = nil
+		end
+
+		-- สถานะ
+		local stateText, stateColor, strokeColor
+		if r.active ~= "" then
+			stateText, stateColor, strokeColor = "ANOMALY", C.red, C.red
+		elseif r.broken then
+			stateText, stateColor, strokeColor = "NO SIGNAL " .. math.ceil(math.max(0, r.left)) .. "s", C.amber, C.amber
+		elseif watching then
+			stateText, stateColor, strokeColor = "ดูอยู่", C.blue, C.blue
+		else
+			stateText, stateColor, strokeColor = "ปกติ", C.green, C.stroke
+		end
+
+		setProp(row.frame, "LayoutOrder", 100 + (r.active ~= "" and 0 or 50) + math.floor(r.cam or 49))
+		setProp(row.cam, "Text", camText)
+		setProp(row.name, "Text", r.name)
+		setProp(row.state, "Text", stateText)
+		setProp(row.state, "TextColor3", stateColor)
+		setProp(row.stroke, "Color", strokeColor)
+
+		if r.active ~= "" and CFG.Details then
+			local line1 = typeLabel
+			if title ~= "" then
+				line1 = typeLabel .. " · " .. title
+			end
+			local line2 = r.desc or ("คำใบ้: " .. hint)
+			local txt = string.format(
+				"%s\n%s\n%ds · id: %s%s",
+				line1,
+				line2,
+				math.floor(elapsed),
+				r.active,
+				watching and " · (กำลังดูกล้องนี้)" or ""
+			)
+			setProp(row.detail, "Text", txt)
+			setProp(row.detail, "Visible", true)
+			setProp(row.frame, "Size", UDim2.new(1, 0, 0, 70))
+		else
+			setProp(row.detail, "Visible", false)
+			setProp(row.frame, "Size", UDim2.new(1, 0, 0, 30))
+		end
+
+		-- กรอบที่ปุ่มกล้อง
+		if CFG.ButtonMark and r.active ~= "" and bar then
+			local btn = bar:FindFirstChild(r.name)
+			if btn and btn:IsA("GuiObject") then
+				ensureBtnMark(btn, typeShort)
+				wantBtn[btn] = true
+			end
+		end
+		-- กรอบบนภาพกล้องที่กำลังดู
+		if CFG.FeedMark and r.active ~= "" and watching and r.feed then
+			ensureFeedMark(r.feed, "ANOMALY · " .. typeLabel)
+			wantFeed[r.feed] = true
+		end
+		-- กรอบแดงตรงจุดผิดปกติ
+		if CFG.SpotMark and r.img and r.active ~= "" then
+			ensureSpotMark(r.img, title ~= "" and title or typeShort)
+			wantSpot[r.img] = true
+		end
+		-- กระพริบเทียบภาพ
+		if CFG.Blink and r.active ~= "" and watching and r.img then
+			blinkTarget = { img = r.img, room = r.name }
+		end
+	end
+	armed = true
+
+	for b in pairs(btnMarks) do
+		if not wantBtn[b] or not b.Parent then
+			destroyMark(btnMarks, b)
+		end
+	end
+	for f in pairs(feedMarks) do
+		if not wantFeed[f] or not f.Parent then
+			destroyMark(feedMarks, f)
+		end
+	end
+	for im in pairs(spotMarks) do
+		if not wantSpot[im] or not im.Parent then
+			destroyMark(spotMarks, im)
+		end
+	end
+	pruneRows(keepRows)
+	pcall(trackResult, d)
+	pcall(autoStep, d)
+
+	-- สรุป
+	local line1
+	if d.over then
+		line1 = '<font color="' .. HEX.amber .. '"><b>จบกะแล้ว</b></font>'
+	elseif d.phase == "running" then
+		local now = workspace:GetServerTimeNow()
+		local start = d.session:GetAttribute("StartTime") or now
+		local secs = d.session:GetAttribute("ShiftSeconds") or 600
+		local ref = d.session:GetAttribute("PausedAt") or now
+		local gm = math.clamp((ref - start) / secs * 360, 0, 360)
+		local h = math.floor(gm / 60)
+		local m = math.floor(gm % 60)
+		local clock = string.format("%02d:%02d AM", (h == 0) and 12 or h, m)
+		line1 = string.format(
+			'<font color="%s"><b>กำลังเล่น</b></font> · %s · เหลือ %s%s',
+			HEX.green,
+			clock,
+			fmtTime(secs - (ref - start)),
+			d.tutorial and " · (Tutorial)" or ""
+		)
+	else
+		line1 = '<font color="' .. HEX.amber .. '"><b>' .. esc(d.phase or "รอเริ่ม") .. "</b></font>"
+	end
+
+	local line2
+	if d.active > 0 then
+		line2 = string.format(
+			'พบ <font color="%s"><b>%d</b></font> จุด: %s',
+			HEX.red,
+			d.active,
+			esc(table.concat(camNames, ", "))
+		)
+	else
+		line2 = '<font color="' .. HEX.dim .. '">ยังไม่พบสิ่งผิดปกติ</font>'
+	end
+
+	local line3 = "ดูกล้อง: " .. (d.watching and esc(d.watching) or "-")
+		.. string.format("  ·  สิทธิ์รายงาน %s/%s", tostring(d.attemptsLeft or "?"), tostring(d.attemptsMax or "?"))
+	summary.Text = line1 .. "\n" .. line2 .. "\n" .. line3
+	reportLbl.Text = string.format("สถานะ: %s\nผลล่าสุด: %s", esc(RS.status), esc(RS.result ~= "" and RS.result or "-"))
+
+	setHeaderState(d.active, table.concat(camNames, ", "))
+end
+
+------------------------------------------------------------------
+-- MAIN LOOP
+------------------------------------------------------------------
+local acc = 0
+local warned = false
+keep(RunService.Heartbeat:Connect(function(dt)
+	if not alive then
+		return
+	end
+	acc = acc + dt
+	pcall(blinkStep)
+	if banner.Visible and os.clock() > bannerUntil then
+		banner.Visible = false
+	end
+	if needUpdate or acc >= CFG.Refresh then
+		acc = 0
+		needUpdate = false
+		local ok, err = pcall(update)
+		if not ok and not warned then
+			warned = true
+			warn("[TA-ESP] update error: " .. tostring(err))
+		end
+	end
+end))
+
+------------------------------------------------------------------
+-- CLEANUP
+------------------------------------------------------------------
+cleanup = function()
+	alive = false
+	for _, c in ipairs(conns) do
+		pcall(function()
+			c:Disconnect()
+		end)
+	end
+	conns = {}
+	pcall(restoreBlink)
+	pcall(function()
+		clearMarks(btnMarks)
+	end)
+	pcall(function()
+		clearMarks(feedMarks)
+	end)
+	pcall(function()
+		clearMarks(spotMarks)
+	end)
+	pcall(function()
+		gui:Destroy()
+	end)
+	if env.__TA_ESP_CLEANUP == cleanup then
+		env.__TA_ESP_CLEANUP = nil
+	end
+end
+env.__TA_ESP_CLEANUP = cleanup
+
+print("[TA-ESP v2] loaded — ปุ่ม ESP มุมซ้ายบน = เปิด/ซ่อนแผง | รายงานอัตโนมัติปิดอยู่ เปิดเองในหัวข้อ 'รายงานสิ่งผิดปกติ'")
